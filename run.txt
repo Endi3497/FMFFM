@@ -1,0 +1,115 @@
+# Run from: /home/jy6923/quantum_mil
+#
+# Main pipeline:
+# - SSL encoder training
+# - save checkpoint every 5 epochs
+# - run downstream MIL AUROC evaluation at each save point (subprocess)
+# - append rows to results/lung/Foundation_model_for_Foundation_models/summary.csv
+python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training.py \
+  --folds 0 \
+  --active_models virchow2,hoptimus1 \
+  --norm_type ln \
+  --train_unique_slides_per_batch 32 \
+  --save_every_epochs 1 \
+  --downstream_device cuda:1 \
+  --downstream_epochs 10000 \
+  --downstream_patience 50 --cov_coefficient 5.0
+
+python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training_hidden.py \
+  --folds 0 \
+  --active_models virchow2,hoptimus1 \
+  --norm_type ln \
+  --train_unique_slides_per_batch 32 \
+  --save_every_epochs 1 \
+  --downstream_device cuda:1 \
+  --downstream_epochs 10000 \
+  --downstream_patience 50 --cov_coefficient 5.0
+
+# Optional: manual downstream re-run for one saved checkpoint
+# python codes/lung/Foundation_model_for_Foundation_models/classical_internal_training_and_inference.py \
+#   --encoder_checkpoint results/lung/Foundation_model_for_Foundation_models/models/<SETTING>_fold0/epoch0005.pt \
+#   --active_models from_ckpt \
+#   --folds 0 \
+#   --device cuda:1
+
+
+/home/jy6923/quantum_mil/results/lung/Foundation_model_for_Foundation_models/logs/hidden_BarlowAlign_modelsvirchow2-hoptimus1_bs512_lr0p0001_hd512_out128_proj512_normln_bl0p005_beps1em12_usb128_ep1000_20260222-182713_fold0/downstream_runs/fold0/epoch0001/single_hoptimus1/models/MIL_from_epoch0001_modelshoptimus1_fusemean_BS2_LR0.01_WD0.01_poolgated_20260222-195840_fold0.pt
+/home/jy6923/quantum_mil/results/lung/Foundation_model_for_Foundation_models/models/hidden_BarlowAlign_modelsvirchow2-hoptimus1_bs512_lr0p0001_hd512_out128_proj512_normln_bl0p005_beps1em12_usb128_ep1000_20260222-182713_fold0/epoch0001.pt
+jy6923@ws:~/quantum_mil$ python codes/lung/Foundation_model_for_Foundation_models/external_validation.py   --encoder_checkpoint /home/jy6923/quantum_mil/results/lung/Foundation_model_for_Foundation_models/models/hidden_BarlowAlign_modelsvirchow2-hoptimus1_bs512_lr0p0001_hd512_out128_proj512_normln_bl0p005_beps1em12_usb128_ep1000_20260222-182713_fold0/epoch0001.pt --mil_checkpoint /home/jy6923/quantum_mil/results/lung/Foundation_model_for_Foundation_models/logs/hidden_BarlowAlign_modelsvirchow2-hoptimus1_bs512_lr0p0001_hd512_out128_proj512_normln_bl0p005_beps1em12_usb128_ep1000_20260222-182713_fold0/downstream_runs/fold0/epoch0001/single_hoptimus1/models/MIL_from_epoch0001_modelshoptimus1_fusemean_BS2_LR0.01_WD0.01_poolgated_20260222-195840_fold0.pt --folds 0 --device cuda:1
+
+
+# Two-way Barlow + ETF (Encoder_Training_hidden.py)
+# 1) Smoke test (1 epoch)
+python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training_hidden.py \
+  --folds 0 \
+  --active_models virchow2,lunit_vits8,hoptimus1 \
+  --align_loss barlow_etf \
+  --norm_type ln \
+  --output_dim 128 \
+  --projector_output_dim 512 \
+  --twoway_private_hidden_dim 512 \
+  --twoway_barlow_coeff 1.0 \
+  --twoway_etf_coeff 1.0 \
+  --barlow_lambda 0.001 \
+  --barlow_eps 1e-12 \
+  --twoway_etf_eps 1e-8 \
+  --train_unique_slides_per_batch 32 \
+  --epochs 1 \
+  --save_every_epochs 1 \
+  --downstream_device cuda:1 \
+  --downstream_epochs 50 \
+  --downstream_patience 20
+
+# 2) Main training example
+python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training_hidden.py \
+  --folds 0 \
+  --active_models virchow2,lunit_vits8,hoptimus1 \
+  --align_loss barlow_etf \
+  --norm_type ln \
+  --output_dim 128 \
+  --projector_output_dim 256 \
+  --twoway_private_hidden_dim 256 \
+  --twoway_barlow_coeff 1 \
+  --twoway_etf_coeff 1 \
+  --barlow_lambda 0.001 \
+  --barlow_eps 1e-12 \
+  --twoway_etf_eps 1e-8 \
+  --train_unique_slides_per_batch 128 \
+  --save_every_epochs 1 \
+  --downstream_device cuda:1 \
+  --downstream_epochs 10000 \
+  --downstream_patience 20 \
+  --downstream mix4 \
+  --downstream_gate_hidden_dim 16 \
+  --downstream_gate_dropout 0.3
+
+# 3) Two-way + downstream mix4 only
+python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training_hidden.py \
+  --folds 0 \
+  --active_models virchow2,lunit_vits8,hoptimus1 \
+  --align_loss barlow_etf \
+  --norm_type ln \
+  --output_dim 128 \
+  --projector_output_dim 256 \
+  --twoway_private_hidden_dim 256 \
+  --twoway_barlow_coeff 1.0 \
+  --twoway_etf_coeff 1.0 \
+  --barlow_lambda 0.001 \
+  --barlow_eps 1e-12 \
+  --twoway_etf_eps 1e-8 \
+  --train_unique_slides_per_batch 128 \
+  --save_every_epochs 1 \
+  --downstream_device cuda:1 \
+  --downstream_epochs 10000 \
+  --downstream_patience 50 \
+  --downstream mix4
+
+# 4) Manual downstream re-run with gated_mix4
+# python codes/lung/Foundation_model_for_Foundation_models/classical_internal_training_and_inference.py \
+#   --encoder_checkpoint /home/jy6923/quantum_mil/results/lung/Foundation_model_for_Foundation_models/models/<SETTING>/epoch0001.pt \
+#   --active_models from_ckpt \
+#   --fusion gated_mix4 \
+#   --gate_hidden_dim 256 \
+#   --gate_dropout 0.0 \
+#   --folds 0 \
+#   --device cuda:1
