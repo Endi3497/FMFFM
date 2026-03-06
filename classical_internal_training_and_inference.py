@@ -3,7 +3,7 @@ Classical internal MIL training + test inference using frozen front-end encoders
 
 Front-end:
 - Loads encoder checkpoint trained by Encoder_Training.py (MultiEncoder)
-- Encodes per-patch h5 features into aligned latent vectors
+- Encodes per-patch parquet features into aligned latent vectors
 - Fuses multi-model embeddings (mean/concat) or uses two-way gated mixing (shared+private)
 
 Back-end:
@@ -16,9 +16,11 @@ Back-end:
 
 import argparse
 import csv
+import hashlib
 import logging
 import math
 import random
+import re
 from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime
@@ -41,9 +43,9 @@ from torch.utils.data import DataLoader, Dataset
 from encoder_training_hidden.models import MultiEncoder
 
 try:
-    import h5py
+    import pyarrow.parquet as pq
 except ImportError:
-    h5py = None
+    pq = None
 
 try:
     from tqdm.auto import tqdm
@@ -54,19 +56,20 @@ except Exception:  # pragma: no cover
 MODEL_KEYS = ("virchow2", "lunit_vits8", "hoptimus1")
 NORM_TYPES = ("bn", "ln")
 NA_TOKENS = {"", "#N/A", "N/A", "NA", "NAN", "NONE", "NULL"}
+PARQUET_SUFFIX = "_features_HavocCoordinates.parquet"
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_VIRCHOW2_ROOT = (
-    "/mnt/storage1/WSI/TCGA/TCGA-LUAD_full/Trident_process/"
-    "20x_224px_0px_overlap/features_virchow2"
+    "/home/jy6923/tmp/data/TCGA-LUAD/20x_224px_0px_overlap/"
+    "grandqc_parquet_virchow2"
 )
 DEFAULT_LUNIT_VITS8_ROOT = (
-    "/mnt/storage1/WSI/TCGA/TCGA-LUAD_full/Trident_process/"
-    "20x_224px_0px_overlap/features_lunit-vits8"
+    "/home/jy6923/tmp/data/TCGA-LUAD/20x_224px_0px_overlap/"
+    "grandqc_parquet_lunit-vits8"
 )
 DEFAULT_HOPTIMUS1_ROOT = (
-    "/mnt/storage1/WSI/TCGA/TCGA-LUAD_full/Trident_process/"
-    "20x_224px_0px_overlap/features_hoptimus1"
+    "/home/jy6923/tmp/data/TCGA-LUAD/20x_224px_0px_overlap/"
+    "grandqc_parquet_hoptimus1"
 )
 DEFAULT_SPLIT_DIR = str(PROJECT_ROOT / "labels" / "lung" / "internal" / "taskA" / "EGFR")
 DEFAULT_OUTPUT_ROOT = str(
@@ -121,16 +124,38 @@ def parse_args() -> argparse.Namespace:
         default=0.01,
         help="Coefficient for per-patch gate entropy regularization in gated_mix4.",
     )
+    p.add_argument(
+        "--gate_input_mode",
+        type=str,
+        default="mean_dev",
+        choices=["raw", "mean_dev"],
+        help=(
+            "Gate input representation for gated_mix4. "
+            "'raw' uses concatenated raw foundation features, "
+            "'mean_dev' uses shared mean + per-model deviations."
+        ),
+    )
 
     p.add_argument("--virchow2_root", type=str, default=DEFAULT_VIRCHOW2_ROOT)
     p.add_argument("--lunit_vits8_root", type=str, default=DEFAULT_LUNIT_VITS8_ROOT)
     p.add_argument("--hoptimus1_root", type=str, default=DEFAULT_HOPTIMUS1_ROOT)
-    p.add_argument("--feature_key", type=str, default="features")
+    p.add_argument(
+        "--feature_key",
+        type=str,
+        default="features",
+        help=(
+            "Optional fallback feature column for parquet formats that do not expose numeric "
+            "columns (unused for grandqc parquet)."
+        ),
+    )
     p.add_argument(
         "--patch_ids_key",
         type=str,
-        default="patch_ids",
-        help="Dataset key for patch ids in h5 (used only when selected patch-id filtering is enabled).",
+        default="patch_id",
+        help=(
+            "Column name for patch ids in parquet "
+            "(used only when selected patch-id filtering is enabled)."
+        ),
     )
     p.add_argument(
         "--selected_patch_ids_csv",
@@ -144,8 +169,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--coords_key",
         type=str,
-        default="coords",
-        help="Dataset key for patch coordinates in h5 (used only when coord filtering is enabled).",
+        default="Coor",
+        help=(
+            "Column name for patch coordinates in parquet "
+            "(used only when coord filtering is enabled)."
+        ),
     )
     p.add_argument(
         "--selected_patch_coords_csv",
@@ -154,6 +182,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Optional CSV to restrict MIL to selected patches by coordinates. "
             "Supported columns: slide_id + (x,y) or (coord_x,coord_y)."
+        ),
+    )
+    p.add_argument(
+        "--patch_sample_ratio",
+        type=float,
+        default=1.0,
+        help=(
+            "Per-slide patch subsampling ratio in (0,1]. "
+            "Applied after optional selected-patch filters. 1.0 means use all patches."
         ),
     )
 
@@ -276,6 +313,12 @@ def parse_folds(folds_arg: str) -> List[int]:
 
 def unique_preserve_order(items: Iterable[str]) -> List[str]:
     return list(dict.fromkeys(items))
+
+
+def stable_slide_seed(slide_id: str, base_seed: int) -> int:
+    digest = hashlib.blake2b(slide_id.encode("utf-8"), digest_size=8).digest()
+    sid_seed = int.from_bytes(digest, byteorder="little", signed=False)
+    return (sid_seed ^ int(base_seed)) & 0xFFFFFFFFFFFFFFFF
 
 
 def make_dirs(root: Path) -> Dict[str, Path]:
@@ -538,33 +581,140 @@ def load_raw_slide_features(
     roots: Dict[str, Path],
     active_models: Sequence[str],
     feature_key: str,
-    patch_ids_key: str = "patch_ids",
-    coords_key: str = "coords",
+    patch_ids_key: str = "patch_id",
+    coords_key: str = "Coor",
+    input_dims: Optional[Dict[str, int]] = None,
     selected_patch_index_map: Optional[Dict[str, List[int]]] = None,
     selected_patch_id_map: Optional[Dict[str, set]] = None,
     selected_patch_coord_map: Optional[Dict[str, set]] = None,
+    patch_sample_ratio: float = 1.0,
+    patch_sample_seed: int = 42,
 ) -> Dict[str, np.ndarray]:
+    def resolve_parquet_path(root: Path, sid: str) -> Path:
+        direct = root / f"{sid}{PARQUET_SUFFIX}"
+        if direct.exists():
+            return direct
+        fallback = root / f"{sid}.parquet"
+        if fallback.exists():
+            return fallback
+        matches = sorted(root.glob(f"{sid}*.parquet"))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise FileNotFoundError(
+                f"Ambiguous parquet match for slide {sid} in {root}: {[str(m) for m in matches[:5]]}"
+            )
+        raise FileNotFoundError(
+            f"Missing parquet file for slide {sid} in {root}. "
+            f"Expected {direct.name} (or {sid}.parquet)"
+        )
+
+    def resolve_feature_columns(parquet_path: Path, model_key: str) -> List[str]:
+        expected_dim = None
+        if input_dims is not None and model_key in input_dims:
+            expected_dim = int(input_dims[model_key])
+        if expected_dim is not None:
+            return [str(i) for i in range(expected_dim)]
+
+        schema_names = list(pq.read_schema(parquet_path).names)
+        numeric_cols = sorted([name for name in schema_names if name.isdigit()], key=lambda x: int(x))
+        if numeric_cols:
+            return numeric_cols
+        if feature_key in schema_names:
+            return [feature_key]
+        raise KeyError(
+            f"No usable feature columns in {parquet_path}. "
+            f"Expected numeric columns or '{feature_key}'."
+        )
+
+    def read_optional_column(parquet_path: Path, column_name: str):
+        try:
+            table = pq.read_table(parquet_path, columns=[column_name])
+        except Exception as exc:
+            text = str(exc).lower()
+            missing_tokens = (
+                "no match for field",
+                "field named",
+                "not found",
+                "missing column",
+            )
+            if any(tok in text for tok in missing_tokens):
+                return None
+            raise
+        return table.column(column_name).to_pylist()
+
+    def parse_coord(value) -> Optional[Tuple[int, int]]:
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple, np.ndarray)) and len(value) >= 2:
+            try:
+                return int(float(value[0])), int(float(value[1]))
+            except (TypeError, ValueError):
+                return None
+        text = str(value).strip()
+        if text == "":
+            return None
+        nums = re.findall(r"-?\d+(?:\.\d+)?", text)
+        if len(nums) < 2:
+            return None
+        try:
+            return int(float(nums[0])), int(float(nums[1]))
+        except ValueError:
+            return None
+
+    def read_feature_array(parquet_path: Path, feature_cols: List[str]) -> np.ndarray:
+        table = pq.read_table(parquet_path, columns=feature_cols)
+        if len(feature_cols) == 1 and feature_cols[0] == feature_key:
+            values = table.column(feature_key).to_pylist()
+            arr = np.asarray(values, dtype=np.float32)
+            if arr.ndim != 2:
+                raise ValueError(
+                    f"Expected 2D feature column '{feature_key}' in {parquet_path}, got shape={arr.shape}"
+                )
+            return arr
+
+        try:
+            arr = table.to_pandas().to_numpy(dtype=np.float32, copy=False)
+        except ImportError as exc:
+            raise ImportError("pandas is required to convert parquet features to numpy.") from exc
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 2D features in {parquet_path}, got shape={arr.shape}")
+        return arr
+
     arrays: Dict[str, np.ndarray] = {}
     patch_ids_by_model: Dict[str, np.ndarray] = {}
     coords_by_model: Dict[str, np.ndarray] = {}
+    parquet_paths: Dict[str, Path] = {}
     counts: List[int] = []
+
+    need_patch_id = bool(selected_patch_id_map and slide_id in selected_patch_id_map)
+    need_coord = bool(selected_patch_coord_map and slide_id in selected_patch_coord_map)
+
     for model_key in active_models:
-        h5_path = roots[model_key] / f"{slide_id}.h5"
-        if not h5_path.exists():
-            raise FileNotFoundError(f"Missing h5 file: {h5_path}")
-        with h5py.File(h5_path, "r") as fp:
-            if feature_key not in fp:
-                raise KeyError(f"'{feature_key}' not found in {h5_path}")
-            ds = fp[feature_key]
-            if ds.ndim != 2:
-                raise ValueError(f"Expected 2D dataset in {h5_path}, got shape={ds.shape}")
-            arr = np.asarray(ds, dtype=np.float32)
-            arrays[model_key] = arr
-            counts.append(arr.shape[0])
-            if selected_patch_id_map and slide_id in selected_patch_id_map and patch_ids_key in fp:
-                patch_ids_by_model[model_key] = np.asarray(fp[patch_ids_key])
-            if selected_patch_coord_map and slide_id in selected_patch_coord_map and coords_key in fp:
-                coords_by_model[model_key] = np.asarray(fp[coords_key])
+        parquet_path = resolve_parquet_path(roots[model_key], slide_id)
+        parquet_paths[model_key] = parquet_path
+
+        feature_cols = resolve_feature_columns(parquet_path, model_key)
+        arr = read_feature_array(parquet_path, feature_cols)
+        arrays[model_key] = arr
+        counts.append(arr.shape[0])
+
+        if need_patch_id:
+            patch_ids = read_optional_column(parquet_path, patch_ids_key)
+            if patch_ids is not None:
+                patch_ids_by_model[model_key] = np.asarray([str(x) for x in patch_ids], dtype=object)
+
+        if need_coord:
+            raw_coords = read_optional_column(parquet_path, coords_key)
+            if raw_coords is not None:
+                parsed = [parse_coord(v) for v in raw_coords]
+                coords = np.zeros((len(parsed), 2), dtype=np.int64)
+                coords[:, :] = np.iinfo(np.int64).min
+                for i, xy in enumerate(parsed):
+                    if xy is not None:
+                        coords[i, 0] = xy[0]
+                        coords[i, 1] = xy[1]
+                coords_by_model[model_key] = coords
 
     usable_count = min(counts)
     if usable_count < 1:
@@ -589,20 +739,24 @@ def load_raw_slide_features(
                     coords = candidate
                     break
             if coords is None:
-                searched_paths = [str(roots[m] / f"{slide_id}.h5") for m in active_models]
+                searched_paths = [str(parquet_paths[m]) for m in active_models if m in parquet_paths]
                 raise KeyError(
                     f"selected coord filtering requested for slide {slide_id}, "
-                    f"but '{coords_key}' was not found in any active-model h5. "
+                    f"but parquet column '{coords_key}' was not found in any active model file. "
                     f"searched={searched_paths}"
                 )
             coords = coords[:usable_count]
             if coords.ndim != 2 or coords.shape[1] < 2:
                 raise ValueError(
-                    f"Expected coords dataset with shape [N,>=2] for slide {slide_id}, got {coords.shape}"
+                    f"Expected coords array with shape [N,>=2] for slide {slide_id}, got {coords.shape}"
                 )
             idx = []
             for i, xy in enumerate(coords):
-                if (int(xy[0]), int(xy[1])) in wanted_coords:
+                if (
+                    int(xy[0]) != np.iinfo(np.int64).min
+                    and int(xy[1]) != np.iinfo(np.int64).min
+                    and (int(xy[0]), int(xy[1])) in wanted_coords
+                ):
                     idx.append(i)
             if idx:
                 selected_idx = np.asarray(idx, dtype=np.int64)
@@ -616,10 +770,10 @@ def load_raw_slide_features(
                     patch_ids = candidate
                     break
             if patch_ids is None:
-                searched_paths = [str(roots[m] / f"{slide_id}.h5") for m in active_models]
+                searched_paths = [str(parquet_paths[m]) for m in active_models if m in parquet_paths]
                 raise KeyError(
                     f"selected patch-id filtering requested for slide {slide_id}, "
-                    f"but '{patch_ids_key}' was not found in any active-model h5. "
+                    f"but parquet column '{patch_ids_key}' was not found in any active model file. "
                     f"searched={searched_paths}"
                 )
             patch_ids = patch_ids[:usable_count]
@@ -631,9 +785,21 @@ def load_raw_slide_features(
     if selected_idx is not None:
         if selected_idx.size < 1:
             raise ValueError(f"No selected patches remained for slide {slide_id}")
-        return {k: v[selected_idx] for k, v in trimmed.items()}
+        filtered = {k: v[selected_idx] for k, v in trimmed.items()}
+    else:
+        filtered = trimmed
 
-    return trimmed
+    if patch_sample_ratio <= 0.0 or patch_sample_ratio > 1.0:
+        raise ValueError(f"patch_sample_ratio must be in (0, 1], got {patch_sample_ratio}")
+    if patch_sample_ratio < 1.0:
+        count = filtered[active_models[0]].shape[0]
+        target = max(1, int(math.ceil(count * float(patch_sample_ratio))))
+        if target < count:
+            rng = np.random.default_rng(stable_slide_seed(slide_id, patch_sample_seed))
+            idx = np.sort(rng.choice(count, size=target, replace=False))
+            filtered = {k: v[idx] for k, v in filtered.items()}
+
+    return filtered
 
 
 def load_selected_patch_filters(
@@ -805,9 +971,12 @@ class RawBagDataset(Dataset):
         feature_key: str,
         patch_ids_key: str,
         coords_key: str,
+        input_dims: Optional[Dict[str, int]],
         selected_patch_index_map: Optional[Dict[str, List[int]]],
         selected_patch_id_map: Optional[Dict[str, set]],
         selected_patch_coord_map: Optional[Dict[str, set]],
+        patch_sample_ratio: float,
+        patch_sample_seed: int,
     ):
         self.rows = list(rows)
         self.roots = roots
@@ -815,9 +984,12 @@ class RawBagDataset(Dataset):
         self.feature_key = feature_key
         self.patch_ids_key = patch_ids_key
         self.coords_key = coords_key
+        self.input_dims = input_dims
         self.selected_patch_index_map = selected_patch_index_map
         self.selected_patch_id_map = selected_patch_id_map
         self.selected_patch_coord_map = selected_patch_coord_map
+        self.patch_sample_ratio = float(patch_sample_ratio)
+        self.patch_sample_seed = int(patch_sample_seed)
 
     def __len__(self):
         return len(self.rows)
@@ -832,9 +1004,12 @@ class RawBagDataset(Dataset):
             feature_key=self.feature_key,
             patch_ids_key=self.patch_ids_key,
             coords_key=self.coords_key,
+            input_dims=self.input_dims,
             selected_patch_index_map=self.selected_patch_index_map,
             selected_patch_id_map=self.selected_patch_id_map,
             selected_patch_coord_map=self.selected_patch_coord_map,
+            patch_sample_ratio=self.patch_sample_ratio,
+            patch_sample_seed=self.patch_sample_seed,
         )
         feats = {k: torch.from_numpy(raw[k]) for k in self.active_models}
         label = float(row["label"])
@@ -1018,7 +1193,9 @@ class TwoWayGatedMILNet(nn.Module):
     - private virchow2
     - private hoptimus1
     - private lunit_vits8
-    Gate inputs are concatenated raw foundation features.
+    Gate input modes:
+    - raw: concatenated raw foundation features
+    - mean_dev: shared mean + per-model deviations to shared
     """
 
     def __init__(
@@ -1031,6 +1208,7 @@ class TwoWayGatedMILNet(nn.Module):
         gate_hidden_dim: int,
         gate_dropout: float,
         gate_temperature: float,
+        gate_input_mode: str,
         compress_dim: int,
         mlp_hidden,
         dropout: float,
@@ -1062,7 +1240,20 @@ class TwoWayGatedMILNet(nn.Module):
         if self.gate_temperature <= 0:
             raise ValueError(f"gate_temperature must be > 0, got {self.gate_temperature}")
 
-        gate_in_dim = int(sum(raw_input_dims[m] for m in self.model_order))
+        self.gate_input_mode = str(gate_input_mode).strip().lower()
+        if self.gate_input_mode not in {"raw", "mean_dev"}:
+            raise ValueError(f"Unsupported gate_input_mode: {gate_input_mode}")
+
+        if self.gate_input_mode == "raw":
+            gate_in_dim = int(sum(raw_input_dims[m] for m in self.model_order))
+            self.gate_common_norm = None
+            self.gate_dev_norm = None
+        else:
+            # [shared_mean(D), dev_v(D), dev_h(D), dev_l(D), ||dev_v||, ||dev_h||, ||dev_l||]
+            gate_in_dim = int((4 * embedding_dim) + 3)
+            self.gate_common_norm = nn.LayerNorm(embedding_dim)
+            self.gate_dev_norm = nn.LayerNorm(embedding_dim)
+
         self.gate_mlp = nn.Sequential(
             nn.Linear(gate_in_dim, gate_hidden_dim),
             nn.GELU(),
@@ -1096,16 +1287,48 @@ class TwoWayGatedMILNet(nn.Module):
             shared_flat = self.shared_encoder(flat_inputs)
             private_flat = self.private_encoder(flat_inputs)
 
-        gate_in = torch.cat([flat_inputs[m] for m in self.model_order], dim=1)
+        shared_vec = torch.stack([shared_flat[m] for m in self.model_order], dim=0).mean(dim=0)
+        private_v = private_flat["virchow2"]
+        private_h = private_flat["hoptimus1"]
+        private_l = private_flat["lunit_vits8"]
+
+        if self.gate_input_mode == "raw":
+            gate_in = torch.cat([flat_inputs[m] for m in self.model_order], dim=1)
+        else:
+            dev_v = private_v - shared_vec
+            dev_h = private_h - shared_vec
+            dev_l = private_l - shared_vec
+
+            shared_for_gate = self.gate_common_norm(shared_vec)
+            dev_v_for_gate = self.gate_dev_norm(dev_v)
+            dev_h_for_gate = self.gate_dev_norm(dev_h)
+            dev_l_for_gate = self.gate_dev_norm(dev_l)
+
+            dev_v_norm = torch.norm(dev_v, p=2, dim=1, keepdim=True)
+            dev_h_norm = torch.norm(dev_h, p=2, dim=1, keepdim=True)
+            dev_l_norm = torch.norm(dev_l, p=2, dim=1, keepdim=True)
+
+            gate_in = torch.cat(
+                [
+                    shared_for_gate,
+                    dev_v_for_gate,
+                    dev_h_for_gate,
+                    dev_l_for_gate,
+                    dev_v_norm,
+                    dev_h_norm,
+                    dev_l_norm,
+                ],
+                dim=1,
+            )
+
         gate_logits = self.gate_mlp(gate_in)
         gate_weights = torch.softmax(gate_logits / self.gate_temperature, dim=1)
 
-        shared_vec = torch.stack([shared_flat[m] for m in self.model_order], dim=0).mean(dim=0)
         fused_flat = (
             gate_weights[:, 0:1] * shared_vec
-            + gate_weights[:, 1:2] * private_flat["virchow2"]
-            + gate_weights[:, 2:3] * private_flat["hoptimus1"]
-            + gate_weights[:, 3:4] * private_flat["lunit_vits8"]
+            + gate_weights[:, 1:2] * private_v
+            + gate_weights[:, 2:3] * private_h
+            + gate_weights[:, 3:4] * private_l
         )
         fused = fused_flat.view(batch_size, max_patches, -1)
         gate_weights = gate_weights.view(batch_size, max_patches, 4)
@@ -1148,9 +1371,12 @@ def build_raw_dataloader(
     feature_key: str,
     patch_ids_key: str,
     coords_key: str,
+    input_dims: Optional[Dict[str, int]],
     selected_patch_index_map: Optional[Dict[str, List[int]]],
     selected_patch_id_map: Optional[Dict[str, set]],
     selected_patch_coord_map: Optional[Dict[str, set]],
+    patch_sample_ratio: float,
+    patch_sample_seed: int,
     batch_size: int,
     num_workers: int,
     shuffle: bool,
@@ -1163,9 +1389,12 @@ def build_raw_dataloader(
         feature_key=feature_key,
         patch_ids_key=patch_ids_key,
         coords_key=coords_key,
+        input_dims=input_dims,
         selected_patch_index_map=selected_patch_index_map,
         selected_patch_id_map=selected_patch_id_map,
         selected_patch_coord_map=selected_patch_coord_map,
+        patch_sample_ratio=patch_sample_ratio,
+        patch_sample_seed=patch_sample_seed,
     )
     return DataLoader(
         ds,
@@ -1431,9 +1660,12 @@ def run_fold(
             feature_key=args.feature_key,
             patch_ids_key=args.patch_ids_key,
             coords_key=args.coords_key,
+            input_dims=raw_input_dims,
             selected_patch_index_map=selected_patch_index_map,
             selected_patch_id_map=selected_patch_id_map,
             selected_patch_coord_map=selected_patch_coord_map,
+            patch_sample_ratio=args.patch_sample_ratio,
+            patch_sample_seed=args.seed,
             batch_size=args.batch_size,
             num_workers=args.num_workers,
             shuffle=True,
@@ -1446,9 +1678,12 @@ def run_fold(
             feature_key=args.feature_key,
             patch_ids_key=args.patch_ids_key,
             coords_key=args.coords_key,
+            input_dims=raw_input_dims,
             selected_patch_index_map=selected_patch_index_map,
             selected_patch_id_map=selected_patch_id_map,
             selected_patch_coord_map=selected_patch_coord_map,
+            patch_sample_ratio=args.patch_sample_ratio,
+            patch_sample_seed=args.seed,
             batch_size=args.batch_size,
             num_workers=args.num_workers,
             shuffle=False,
@@ -1461,9 +1696,12 @@ def run_fold(
             feature_key=args.feature_key,
             patch_ids_key=args.patch_ids_key,
             coords_key=args.coords_key,
+            input_dims=raw_input_dims,
             selected_patch_index_map=selected_patch_index_map,
             selected_patch_id_map=selected_patch_id_map,
             selected_patch_coord_map=selected_patch_coord_map,
+            patch_sample_ratio=args.patch_sample_ratio,
+            patch_sample_seed=args.seed,
             batch_size=args.batch_size,
             num_workers=args.num_workers,
             shuffle=False,
@@ -1478,6 +1716,7 @@ def run_fold(
             gate_hidden_dim=args.gate_hidden_dim,
             gate_dropout=args.gate_dropout,
             gate_temperature=args.gate_temperature,
+            gate_input_mode=args.gate_input_mode,
             compress_dim=args.compress_dim,
             mlp_hidden=args.mlp_hidden_dim,
             dropout=args.dropout,
@@ -1648,6 +1887,7 @@ def run_fold(
         save_payload["gate_temperature"] = args.gate_temperature
         save_payload["gate_balance_coeff"] = args.gate_balance_coeff
         save_payload["gate_entropy_coeff"] = args.gate_entropy_coeff
+        save_payload["gate_input_mode"] = args.gate_input_mode
     torch.save(save_payload, model_path)
     logger.info("Saved MIL model: %s", model_path)
 
@@ -1669,8 +1909,8 @@ def run_fold(
 
 
 def main() -> None:
-    if h5py is None:
-        raise ImportError("h5py is required. Please install it (e.g., pip install h5py).")
+    if pq is None:
+        raise ImportError("pyarrow is required. Please install it (e.g., pip install pyarrow).")
 
     args = parse_args()
     if args.gate_temperature <= 0:
@@ -1679,6 +1919,8 @@ def main() -> None:
         raise ValueError("--gate_balance_coeff must be >= 0.")
     if args.gate_entropy_coeff < 0:
         raise ValueError("--gate_entropy_coeff must be >= 0.")
+    if args.gate_input_mode not in {"raw", "mean_dev"}:
+        raise ValueError("--gate_input_mode must be one of {raw, mean_dev}.")
     set_seed(args.seed)
     device = resolve_device(args.device)
 
@@ -1699,11 +1941,13 @@ def main() -> None:
     logger.info("encoder_checkpoint=%s", args.encoder_checkpoint)
     if args.selected_patch_ids_csv and args.selected_patch_coords_csv:
         raise ValueError("Use only one of --selected_patch_ids_csv or --selected_patch_coords_csv.")
+    if args.patch_sample_ratio <= 0.0 or args.patch_sample_ratio > 1.0:
+        raise ValueError("--patch_sample_ratio must be in (0, 1].")
     selected_patch_index_map, selected_patch_id_map = load_selected_patch_filters(args.selected_patch_ids_csv)
     selected_patch_coord_map = load_selected_coord_filters(args.selected_patch_coords_csv)
     if args.selected_patch_ids_csv:
         logger.info(
-            "Selected-patch filter enabled: %s | slides(index)=%d | slides(id)=%d | patch_ids_key=%s",
+            "Selected-patch filter enabled: %s | slides(index)=%d | slides(id)=%d | patch_ids_col=%s",
             str(Path(args.selected_patch_ids_csv).expanduser().resolve()),
             len(selected_patch_index_map),
             len(selected_patch_id_map),
@@ -1711,10 +1955,16 @@ def main() -> None:
         )
     if args.selected_patch_coords_csv:
         logger.info(
-            "Selected-coord filter enabled: %s | slides(coords)=%d | coords_key=%s",
+            "Selected-coord filter enabled: %s | slides(coords)=%d | coords_col=%s",
             str(Path(args.selected_patch_coords_csv).expanduser().resolve()),
             len(selected_patch_coord_map),
             args.coords_key,
+        )
+    if args.patch_sample_ratio < 1.0:
+        logger.info(
+            "Patch subsampling enabled: ratio=%.4f (deterministic per slide with seed=%d)",
+            args.patch_sample_ratio,
+            args.seed,
         )
 
     encoder: Optional[MultiEncoder] = None
@@ -1750,6 +2000,15 @@ def main() -> None:
             encoder_ckpt.get("resolved_norm_type", "bn"),
             encoder_ckpt.get("resolved_private_hidden_dim"),
             args.fusion,
+        )
+        logger.info(
+            "Gate config: input_mode=%s hidden_dim=%d dropout=%.3f temp=%.3f balance=%.4f entropy=%.4f",
+            args.gate_input_mode,
+            args.gate_hidden_dim,
+            args.gate_dropout,
+            args.gate_temperature,
+            args.gate_balance_coeff,
+            args.gate_entropy_coeff,
         )
     else:
         encoder, active_models, encoder_input_dims, encoder_out_dim, encoder_ckpt = load_frozen_encoder(
@@ -1797,9 +2056,12 @@ def main() -> None:
                 feature_key=args.feature_key,
                 patch_ids_key=args.patch_ids_key,
                 coords_key=args.coords_key,
+                input_dims=encoder_input_dims,
                 selected_patch_index_map=selected_patch_index_map or None,
                 selected_patch_id_map=selected_patch_id_map or None,
                 selected_patch_coord_map=selected_patch_coord_map or None,
+                patch_sample_ratio=args.patch_sample_ratio,
+                patch_sample_seed=args.seed,
             )
             fused = encode_fused_slide(
                 raw_arrays=raw,
@@ -1826,10 +2088,12 @@ def main() -> None:
         raise ValueError(f"Unsupported fusion: {args.fusion}")
     logger.info("MIL input_dim=%d", mil_input_dim)
 
+    gate_mode_tag = f"_gmode{args.gate_input_mode}" if args.fusion == "gated_mix4" else ""
     run_name = (
         f"MIL_from_{enc_stem}"
         f"_models{'-'.join(active_models)}"
         f"_fuse{args.fusion}"
+        f"{gate_mode_tag}"
         f"_BS{args.batch_size}"
         f"_LR{args.lr}"
         f"_WD{args.weight_decay}"

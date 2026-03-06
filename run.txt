@@ -79,9 +79,11 @@ python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training_hidden
   --downstream_device cuda:1 \
   --downstream_epochs 10000 \
   --downstream_patience 20 \
-  --downstream mix4 \
+  --downstream True \
+  --downstream_modes mix4 \
   --downstream_gate_hidden_dim 16 \
-  --downstream_gate_dropout 0.3
+  --downstream_gate_dropout 0.3 \
+  --downstream_gate_input_mode mean_dev
 
 # 3) Two-way + downstream mix4 only
 python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training_hidden.py \
@@ -102,7 +104,9 @@ python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training_hidden
   --downstream_device cuda:1 \
   --downstream_epochs 10000 \
   --downstream_patience 50 \
-  --downstream mix4
+  --downstream True \
+  --downstream_modes mix4 \
+  --downstream_gate_input_mode mean_dev
 
 # 4) Manual downstream re-run with gated_mix4
 # python codes/lung/Foundation_model_for_Foundation_models/classical_internal_training_and_inference.py \
@@ -111,5 +115,51 @@ python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training_hidden
 #   --fusion gated_mix4 \
 #   --gate_hidden_dim 256 \
 #   --gate_dropout 0.0 \
+#   --gate_input_mode mean_dev \
 #   --folds 0 \
 #   --device cuda:1
+
+# 5) Two-way VICReg + ETF (use --align_loss vicreg; internally mapped to vicreg_etf)
+python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training_hidden.py \
+  --folds 0 \
+  --active_models virchow2,lunit_vits8,hoptimus1 \
+  --align_loss vicreg \
+  --norm_type ln \
+  --output_dim 128 \
+  --projector_output_dim 256 \
+  --twoway_private_hidden_dim 256 \
+  --sim_coefficient 25 \
+  --std_coefficient 25 \
+  --cov_coefficient 5 \
+  --eps 1e-4 \
+  --twoway_vicreg_coeff 1.0 \
+  --twoway_etf_coeff 1.0 \
+  --twoway_etf_eps 1e-8 \
+  --train_unique_slides_per_batch 128 \
+  --save_every_epochs 1 \
+  --downstream True \
+  --downstream_modes mix4 \
+  --downstream_device cuda:1
+
+
+
+  cd /home/jy6923/quantum_mil
+
+python codes/lung/Foundation_model_for_Foundation_models/Encoder_Training_hidden.py \
+  --folds 0 \
+  --active_models virchow2,lunit_vits8,hoptimus1 \
+  --align_loss vicreg \
+  --norm_type ln \
+  --output_dim 128 \
+  --projector_output_dim 256 \
+  --twoway_private_hidden_dim -1 \
+  --sim_coefficient 25 \
+  --std_coefficient 25 \
+  --cov_coefficient 3 \
+  --eps 1e-4 \
+  --twoway_vicreg_coeff 1.0 \
+  --twoway_etf_coeff 1.0 \
+  --twoway_etf_eps 1e-8 \
+  --train_unique_slides_per_batch 128 \
+  --save_every_epochs 1 \
+  --downstream False 

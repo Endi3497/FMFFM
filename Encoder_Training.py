@@ -58,6 +58,18 @@ DEFAULT_HOPTIMUS1_ROOT = (
     "/mnt/storage1/WSI/TCGA/TCGA-LUAD_full/Trident_process/"
     "20x_224px_0px_overlap/features_hoptimus1"
 )
+DEFAULT_DOWNSTREAM_VIRCHOW2_ROOT = (
+    "/home/jy6923/tmp/data/TCGA-LUAD/20x_224px_0px_overlap/"
+    "grandqc_parquet_virchow2"
+)
+DEFAULT_DOWNSTREAM_LUNIT_VITS8_ROOT = (
+    "/home/jy6923/tmp/data/TCGA-LUAD/20x_224px_0px_overlap/"
+    "grandqc_parquet_lunit-vits8"
+)
+DEFAULT_DOWNSTREAM_HOPTIMUS1_ROOT = (
+    "/home/jy6923/tmp/data/TCGA-LUAD/20x_224px_0px_overlap/"
+    "grandqc_parquet_hoptimus1"
+)
 DEFAULT_SPLIT_DIR = str(PROJECT_ROOT / "labels" / "lung" / "internal" / "taskA" / "EGFR")
 DEFAULT_MODELS_DIR = str(
     PROJECT_ROOT / "results" / "lung" / "Foundation_model_for_Foundation_models" / "models"
@@ -309,6 +321,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--downstream_device", type=str, default="cuda:1")
     parser.add_argument("--downstream_epochs", type=int, default=50)
     parser.add_argument("--downstream_patience", type=int, default=20)
+    parser.add_argument(
+        "--downstream_virchow2_root",
+        type=str,
+        default=DEFAULT_DOWNSTREAM_VIRCHOW2_ROOT,
+        help="Virchow2 parquet root passed to downstream MIL script.",
+    )
+    parser.add_argument(
+        "--downstream_lunit_vits8_root",
+        type=str,
+        default=DEFAULT_DOWNSTREAM_LUNIT_VITS8_ROOT,
+        help="Lunit-vits8 parquet root passed to downstream MIL script.",
+    )
+    parser.add_argument(
+        "--downstream_hoptimus1_root",
+        type=str,
+        default=DEFAULT_DOWNSTREAM_HOPTIMUS1_ROOT,
+        help="Hoptimus1 parquet root passed to downstream MIL script.",
+    )
 
     parser.add_argument("--sim_coefficient", type=float, default=25.0)
     parser.add_argument("--std_coefficient", type=float, default=25.0)
@@ -1030,11 +1060,11 @@ def run_downstream_auroc(
         "--folds",
         str(fold),
         "--virchow2_root",
-        args.virchow2_root,
+        args.downstream_virchow2_root,
         "--lunit_vits8_root",
-        args.lunit_vits8_root,
+        args.downstream_lunit_vits8_root,
         "--hoptimus1_root",
-        args.hoptimus1_root,
+        args.downstream_hoptimus1_root,
         "--split_dir",
         args.split_dir,
         "--fold_filename_pattern",
